@@ -1838,4 +1838,156 @@ tool({
       if (pickMode) {
         const b = pv.st.base, d = b.getContext('2d').getImageData(Math.min(b.width - 1, Math.floor(x * b.width)), Math.min(b.height - 1, Math.floor(y * b.height)), 1, 1).data;
         form.c.color.set('#' + [d[0], d[1], d[2]].map(v => v.toString(16).padStart(2, '0')).join(''));
-        pickMode = false; pickBtn.textContent = '🎨 Pick co
+        pickMode = false; pickBtn.textContent = '🎨 Pick colour from page'; pv.draw(); return;
+      }
+      drag = { x0: x, y0: y, rect: { x, y, w: 0, h: 0 } };
+      pv.canvas.setPointerCapture(e.pointerId);
+    });
+    pv.canvas.addEventListener('pointermove', e => {
+      if (!drag) return;
+      const [x, y] = fracPt(e);
+      drag.rect = { x: Math.min(drag.x0, x), y: Math.min(drag.y0, y), w: Math.abs(x - drag.x0), h: Math.abs(y - drag.y0) };
+      pv.draw();
+    });
+    const endDrag = () => {
+      if (!drag) return;
+      if (drag.rect.w > 0.005 && drag.rect.h > 0.005) rects.push(drag.rect);
+      drag = null; renderRects(); pv.draw();
+    };
+    pv.canvas.addEventListener('pointerup', endDrag);
+    pv.canvas.addEventListener('pointercancel', () => { drag = null; pv.draw(); });
+    function renderRects() {
+      rectBox.innerHTML = '';
+      if (!rects.length) rectBox.append(h('div', { class: 'meta' }, 'No area drawn yet.'));
+      rects.forEach((r, i) => rectBox.append(h('div', { class: 'rectrow' },
+        h('span', null, 'Area ' + (i + 1) + ' — ' + Math.round(r.w * 100) + '% × ' + Math.round(r.h * 100) + '% of the page'),
+        h('button', { class: 'x', onclick: () => { rects.splice(i, 1); renderRects(); pv.draw(); } }, '✕'))));
+      if (rects.length) rectBox.append(h('button', { onclick: () => { rects = []; renderRects(); pv.draw(); } }, 'Clear all areas'));
+      pv.draw();
+    }
+
+    /* ----- run ----- */
+    async function run() {
+      await withBusy(go, 'Working…', async () => {
+        const s = form.get(), outs = []; let removed = 0;
+        if (s.mode === 'detect' && !sel.size) throw new Error('Tick at least one item to delete.');
+        if (s.mode === 'cover' && !rects.length) throw new Error('Draw a rectangle on the preview over the watermark first.');
+        for (let i = 0; i < list.items.length; i++) {
+          const f = list.items[i].file; prog.set(i / list.items.length, 'Processing ' + f.name);
+          try {
+            const pdf = await loadLib(f);
+            if (s.mode === 'detect') removed += removeWatermarks(pdf, sel);
+            else {
+              const pages = pdf.getPages(), pick = selectPages(s.pagesMode, s.pagesRange, pages.length), color = hexRgb(s.color);
+              pages.forEach((page, idx) => {
+                if (!pick.has(idx)) return;
+                const pi = pageInfo(page);
+                rects.forEach(r => {
+                  const x0 = r.x * pi.pw, x1 = (r.x + r.w) * pi.pw, y0 = (1 - r.y - r.h) * pi.ph, y1 = (1 - r.y) * pi.ph;
+                  const c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => toUser(pi, x, y));
+                  const xs = c.map(p => p[0]), ys = c.map(p => p[1]);
+                  page.drawRectangle({ x: pi.x0 + Math.min(...xs), y: pi.y0 + Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys), color, borderWidth: 0 });
+                  removed++;
+                });
+              });
+            }
+            outs.push({ name: baseName(f.name) + s.suffix + '.pdf', data: await pdf.save() });
+          } catch (e) { console.error(e); toast(f.name + ': ' + (e.message || 'failed'), 'err'); }
+        }
+        prog.hide();
+        if (!outs.length) return;
+        res.show(outs, s.mode === 'detect' ? removed + ' object(s) removed' : removed + ' box(es) added');
+        if (s.mode === 'detect' && !removed) toast('Nothing matched in these files, so they are unchanged.', 'err');
+      });
+    }
+
+    onForm(); renderCands(); renderRects();
+    root.append(splitLayout(panel(null, pv.el), h('div', null,
+      panel('1. PDF files', dropZone({ kind: 'pdf', onFiles: fs => list.add(fs) }), list.el),
+      templateBar('unwatermark', form),
+      panel('2. Method', fMode, detectGroup, coverGroup, fSuffix),
+      h('div', { class: 'warn' }, 'Only remove watermarks from documents you created or have permission to edit.'),
+      panel(null, h('div', { class: 'btnrow' }, go), prog.el, res.el))));
+  }
+});
+
+/* ===================== HOME + ROUTER ===================== */
+const CATS = [
+  ['Organize', 'Organize PDF'],
+  ['Optimize', 'Optimize PDF'],
+  ['Convert', 'Convert PDF'],
+  ['Edit', 'Edit PDF']
+];
+const UNAVAILABLE = [
+  ['PDF → Word / PowerPoint / Excel', 'Rebuilding layouts needs a server-side converter.'],
+  ['Word / PowerPoint / Excel → PDF', 'Needs an Office rendering engine.'],
+  ['OCR PDF', 'Needs a large OCR engine (Tesseract.js can be added later).'],
+  ['Protect / Unlock PDF', 'Needs an encryption library (qpdf WASM can be added later).'],
+  ['Repair PDF', 'Needs a dedicated recovery engine.'],
+  ['Compare PDF', 'Can be added later.'],
+  ['Redact PDF', 'Needs true content removal; can be added later.'],
+  ['Translate PDF', 'Needs an AI translation service.'],
+  ['HTML to PDF', 'Needs a server-side browser.'],
+  ['PDF to PDF/A', 'Needs a server-side engine.'],
+  ['Scan to PDF', 'Use "Image to PDF" with photos from your phone.']
+];
+
+function renderHome(app) {
+  const grid = h('div');
+  const search = h('input', { type: 'search', placeholder: 'Search tools…', class: 'search', oninput: draw });
+  function draw() {
+    const q = search.value.trim().toLowerCase();
+    grid.innerHTML = '';
+    CATS.forEach(([cat, label]) => {
+      const list = TOOLS.filter(t => t.cat === cat && (!q || (t.title + ' ' + t.desc).toLowerCase().includes(q)));
+      if (!list.length) return;
+      grid.append(h('h2', { class: 'cat' }, label),
+        h('div', { class: 'cards' }, list.map(t => h('a', { class: 'card', href: '#/' + t.id },
+          h('span', { class: 'ticon', style: { background: t.color } }, t.icon), h('h3', null, t.title), h('p', null, t.desc)))));
+    });
+    if (!grid.children.length) grid.append(h('p', { class: 'note' }, 'No tools match your search.'));
+  }
+  draw();
+  app.append(
+    h('div', { class: 'hero' }, h('h1', null, 'Every PDF tool you need, on your own computer'),
+      h('p', null, 'Pick a tool, or just drop PDFs / images anywhere on this page. Your files are processed inside your browser and never uploaded anywhere.'), search),
+    grid,
+    h('details', { class: 'unavail' }, h('summary', null, 'Tools from other sites that are not available in this offline version'),
+      h('ul', null, UNAVAILABLE.map(([n, why]) => h('li', null, h('b', null, n), ' — ', why)))));
+}
+
+function route() {
+  const id = location.hash.replace(/^#\/?/, ''), def = TOOLS.find(t => t.id === id), app = $q('#app');
+  app.innerHTML = ''; window.scrollTo(0, 0);
+  if (!Workspace.sending) Workspace.chain = [];
+  Workspace.sending = false; Workspace.zones = []; Workspace.currentTool = def ? { id: def.id, title: def.title } : null;
+  const pend = Workspace.pending; Workspace.pending = null;
+  document.title = def ? def.title + ' · PDF Toolkit' : 'PDF Toolkit';
+  app.classList.toggle('wide', !!def && ['watermark', 'unwatermark', 'pagenumbers', 'crop', 'edit', 'rotate', 'organize'].includes(def.id));
+  if (!window.PDFLib || !window.pdfjsLib || !window.JSZip) {
+    app.append(h('div', { class: 'banner' }, 'Some libraries could not be loaded from the internet (pdf-lib, pdf.js, JSZip). Check your connection and reload the page.'));
+    if (!window.PDFLib) return;
+  }
+  if (!def) { renderHome(app); return; }
+  app.append(h('a', { class: 'back', href: '#/' }, '← All tools'),
+    h('div', { class: 'thead' }, h('span', { class: 'ticon', style: { background: def.color } }, def.icon), h('div', null, h('h1', null, def.title), h('p', null, def.desc))));
+  if (Workspace.chain.length > 1) {
+    const bar = h('div', { class: 'chain' }, '🔗 Chain:',
+      Workspace.chain.map((t, i) => h('span', { class: i === Workspace.chain.length - 1 ? 'cur' : '' }, (i ? '→ ' : '') + t)),
+      h('button', { class: 'x', title: 'Hide', onclick: () => { Workspace.chain = []; bar.remove(); } }, '✕'));
+    app.append(bar);
+  }
+  const body = h('div', { class: 'tbody' }); app.append(body);
+  try { def.render(body); } catch (e) { console.error(e); body.append(h('div', { class: 'banner' }, 'Something went wrong: ' + e.message)); }
+  if (pend && pend.length) {
+    const rest = Workspace.deliver(pend);
+    if (rest.length) toast(rest.length + ' file(s) cannot be used in this tool', 'err');
+    else toast('Loaded ' + (pend.length === 1 ? pend[0].name : pend.length + ' files') + ' from the previous step');
+  }
+}
+window.addEventListener('hashchange', route);
+route();
+
+</script>
+</body>
+</html>
