@@ -107,6 +107,13 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .badge{display:inline-block;margin-left:6px;background:#dcfce7;color:#166534;border-radius:20px;padding:1px 8px;font-size:11px;font-weight:600}
 .warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:10px;padding:8px 12px;font-size:13px;margin:8px 0 14px}
 .rectrow{display:flex;gap:8px;align-items:center;justify-content:space-between;margin:4px 0;font-size:13px}
+.chain{background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3;border-radius:10px;padding:6px 12px;font-size:13px;margin:0 0 14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.chain .cur{font-weight:700}
+.veil{position:fixed;inset:0;z-index:80;background:rgba(79,70,229,.16);border:4px dashed var(--acc);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font-size:26px;font-weight:700;color:var(--acc2);pointer-events:none}
+.veil small{font-size:14px;font-weight:500;color:var(--mute)}
+.cont{margin-top:12px;padding-top:10px;border-top:1px dashed #86efac}
+.usebtn{margin-top:8px;width:100%}
+.chooser{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 14px}
 .mdout{font-family:ui-monospace,Consolas,monospace;font-size:13px;width:100%}
 .banner{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:10px;padding:12px 14px;margin:10px 0}
 #toasts{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);display:grid;gap:8px;z-index:99}
@@ -128,6 +135,41 @@ if (window.pdfjsLib) {
 }
 const TOOLS = [];
 const tool = def => TOOLS.push(def);
+
+/* ---------- Workspace: lets files travel between tools without download / re-upload ---------- */
+const TOOL_ACCEPTS = { jpg2pdf: 'image' };            // every other tool takes PDFs
+const toolAccepts = id => TOOL_ACCEPTS[id] || 'pdf';
+const Workspace = {
+  last: [],            // newest results (File objects) - offered as "Use previous result"
+  pending: null,       // files waiting for the next tool page to pick them up
+  chain: [],           // titles of tools used in this chain
+  sending: false,
+  currentTool: null,   // { id, title } of the open tool page
+  zones: [],           // drop targets of the open page: { kind, multiple, secondary, test, accept }
+  /* open another tool with these files already loaded */
+  send(files, toolId, fresh) {
+    const t = TOOLS.find(x => x.id === toolId); if (!t) return;
+    if (fresh) Workspace.chain = [];
+    else { if (!Workspace.chain.length && Workspace.currentTool) Workspace.chain.push(Workspace.currentTool.title); Workspace.chain.push(t.title); }
+    Workspace.pending = files; Workspace.sending = true;
+    const target = '#/' + toolId;
+    if (location.hash === target) route(); else location.hash = target;
+  },
+  /* give files to the open page's drop targets; returns the files nobody wanted */
+  deliver(files) {
+    let rest = [...files];
+    [false, true].forEach(secondary => Workspace.zones.filter(z => !!z.secondary === secondary).forEach(z => {
+      const m = rest.filter(z.test); if (!m.length) return;
+      rest = rest.filter(f => !z.test(f)); z.accept(z.multiple ? m : [m[0]]);
+      if (!z.multiple && m.length > 1) toast('This tool uses one file at a time - only the first was used');
+    }));
+    return rest;
+  }
+};
+/* extra places a dropped file can go on a page (e.g. an image becomes the watermark) */
+function registerDropTarget({ kind, multiple = false, accept }) {
+  Workspace.zones.push({ kind, multiple, secondary: true, test: kind === 'pdf' ? isPdf : isImg, accept });
+}
 
 /* ---------- DOM helper ---------- */
 function h(tag, props, ...kids) {
@@ -343,13 +385,19 @@ function dropZone({ kind, multiple = true, text, onFiles }) {
   const handle = list => {
     const fs = [...list].filter(test);
     if (!fs.length) { toast('Please choose ' + (kind === 'pdf' ? 'PDF' : 'image') + ' files', 'err'); return; }
+    if (!multiple && fs.length > 1) toast('This tool uses one file at a time - only the first was used');
     onFiles(multiple ? fs : [fs[0]]);
   };
   input.onchange = () => { handle(input.files); input.value = ''; };
   ['dragenter', 'dragover'].forEach(ev => box.addEventListener(ev, e => { e.preventDefault(); box.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => box.addEventListener(ev, e => { e.preventDefault(); box.classList.remove('over'); }));
-  box.addEventListener('drop', e => handle(e.dataTransfer.files));
-  return h('div', null, box, input);
+  /* a drop on the box is routed by the page-wide handler (below), so images dropped here can still find their right place */
+  Workspace.zones.push({ kind, multiple, secondary: false, test, accept: fs => onFiles(fs) });
+  const wrap = h('div', null, box, input);
+  const prev = Workspace.last.filter(test);
+  if (prev.length) wrap.append(h('button', { class: 'usebtn', onclick: () => handle(multiple ? prev : [prev[0]]) },
+    '📎 Use previous result: ' + (prev.length === 1 ? prev[0].name : prev.length + ' files')));
+  return wrap;
 }
 function enableReorder(container, arr, rerender) {
   let from = null;
@@ -397,9 +445,58 @@ function resultsBox(zipName = 'pdf-files.zip') {
       });
       else el.append(h('div', { class: 'meta' }, outs.length + ' files created'));
       if (outs.length > 1) el.append(h('button', { class: 'primary', onclick: () => zipAndSave(outs.map(o => ({ name: o.name, data: o.data })), zipName) }, 'Download all (ZIP)'));
+      /* chain: keep working on the result in another tool, no download needed */
+      const files = outs.map(o => new File([blobOf(o)], o.name, { type: o.type || 'application/pdf' }));
+      Workspace.last = files;
+      const kind = files.every(isPdf) ? 'pdf' : files.every(isImg) ? 'image' : null;
+      if (kind) {
+        const here = Workspace.currentTool && Workspace.currentTool.id;
+        const targets = TOOLS.filter(t => toolAccepts(t.id) === kind);
+        const quick = (kind === 'pdf' ? ['watermark', 'pagenumbers', 'compress', 'merge'] : ['jpg2pdf']).map(id => targets.find(t => t.id === id)).filter(t => t && t.id !== here);
+        const pick = h('select', { onchange: () => { if (pick.value) Workspace.send(files, pick.value); } },
+          h('option', { value: '' }, 'More tools…'), targets.map(t => h('option', { value: t.id }, t.icon + ' ' + t.title + (t.id === here ? ' (again)' : ''))));
+        el.append(h('div', { class: 'cont' }, h('div', { class: 'meta' }, '🔗 Keep working on ' + (files.length > 1 ? 'these files' : 'this file') + ' - no download or re-upload needed:'),
+          h('div', { class: 'btnrow' }, quick.map(t => h('button', { onclick: () => Workspace.send(files, t.id) }, t.icon + ' ' + t.title)), pick)));
+      }
     }
   };
 }
+
+/* ---------- drop files ANYWHERE on the page ---------- */
+function askWhere(files) {
+  const groups = [['pdf', files.filter(isPdf)], ['image', files.filter(isImg)]].filter(g => g[1].length);
+  const modal = h('div', { class: 'modal', onclick: e => { if (e.target === modal) modal.remove(); } },
+    h('div', { class: 'mbox' }, h('h3', null, 'What do you want to do with ' + (files.length === 1 ? 'this file' : 'these files') + '?'),
+      groups.map(([kind, fs]) => h('div', null,
+        h('div', { class: 'meta' }, fs.length + ' ' + (kind === 'pdf' ? 'PDF' : 'image') + ' file(s): ' + fs.map(f => f.name).join(', ')),
+        h('div', { class: 'chooser' }, TOOLS.filter(t => toolAccepts(t.id) === kind).map(t =>
+          h('button', { onclick: () => { modal.remove(); Workspace.send(fs, t.id, true); } }, t.icon + ' ' + t.title))))),
+      h('div', { class: 'btnrow' }, h('button', { onclick: () => modal.remove() }, 'Cancel'))));
+  document.body.append(modal);
+}
+function handleGlobalDrop(files) {
+  const ok = files.filter(f => isPdf(f) || isImg(f));
+  if (!ok.length) { toast('Only PDF and image files can be used', 'err'); return; }
+  if (ok.length < files.length) toast((files.length - ok.length) + ' unsupported file(s) ignored');
+  const rest = Workspace.deliver(ok);
+  if (rest.length) askWhere(rest);
+}
+(function initGlobalDrop() {
+  const veil = h('div', { class: 'veil hide' }, h('div', { id: 'veilTxt' }), h('small', null, 'PDF or image files'));
+  document.body.append(veil);
+  const hasFiles = e => e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+  const hide = () => veil.classList.add('hide');
+  window.addEventListener('dragenter', e => {
+    if (!hasFiles(e)) return; e.preventDefault();
+    $q('#veilTxt').textContent = Workspace.zones.length ? 'Drop to add to “' + (Workspace.currentTool ? Workspace.currentTool.title : 'this page') + '”' : 'Drop your files to get started';
+    veil.classList.remove('hide');
+  });
+  window.addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+  window.addEventListener('dragleave', e => { if (hasFiles(e) && !e.relatedTarget) hide(); });
+  window.addEventListener('dragend', hide);
+  window.addEventListener('drop', hide, true);
+  window.addEventListener('drop', e => { if (!hasFiles(e)) return; e.preventDefault(); handleGlobalDrop([...e.dataTransfer.files]); });
+})();
 
 /* ---------- form builder (get/set => templates work automatically) ---------- */
 function makeForm(onChange) {
@@ -830,6 +927,8 @@ tool({
         prog.hide(); if (outs.length) res.show(outs);
       });
     }
+    /* an image dropped anywhere on this page becomes the watermark */
+    registerDropTarget({ kind: 'image', accept: async fs => { try { imgCtl.set(await fileToSmallDataURL(fs[0])); form.c.mode.set('image'); onForm(); toast('Watermark image set'); } catch (e) { toast(e.message, 'err'); } } });
     onForm();
     root.append(splitLayout(panel(null, pv.el), h('div', null,
       panel('1. PDF files', dropZone({ kind: 'pdf', onFiles: fs => list.add(fs) }), list.el),
@@ -1114,6 +1213,8 @@ tool({
           h('button', { onclick: () => signatureModal(d => addImageData(d, 0.25)) }, '✍️ Signature')),
         count, props),
       panel(null, h('div', { class: 'btnrow' }, go), prog.el, res.el))));
+    /* an image dropped anywhere on this page is placed on the current page */
+    registerDropTarget({ kind: 'image', accept: async fs => { try { await addImageData(await fileToSmallDataURL(fs[0]), 0.3); } catch (e) { toast(e.message, 'err'); } } });
     renderProps();
   }
 });
@@ -1737,142 +1838,4 @@ tool({
       if (pickMode) {
         const b = pv.st.base, d = b.getContext('2d').getImageData(Math.min(b.width - 1, Math.floor(x * b.width)), Math.min(b.height - 1, Math.floor(y * b.height)), 1, 1).data;
         form.c.color.set('#' + [d[0], d[1], d[2]].map(v => v.toString(16).padStart(2, '0')).join(''));
-        pickMode = false; pickBtn.textContent = '🎨 Pick colour from page'; pv.draw(); return;
-      }
-      drag = { x0: x, y0: y, rect: { x, y, w: 0, h: 0 } };
-      pv.canvas.setPointerCapture(e.pointerId);
-    });
-    pv.canvas.addEventListener('pointermove', e => {
-      if (!drag) return;
-      const [x, y] = fracPt(e);
-      drag.rect = { x: Math.min(drag.x0, x), y: Math.min(drag.y0, y), w: Math.abs(x - drag.x0), h: Math.abs(y - drag.y0) };
-      pv.draw();
-    });
-    const endDrag = () => {
-      if (!drag) return;
-      if (drag.rect.w > 0.005 && drag.rect.h > 0.005) rects.push(drag.rect);
-      drag = null; renderRects(); pv.draw();
-    };
-    pv.canvas.addEventListener('pointerup', endDrag);
-    pv.canvas.addEventListener('pointercancel', () => { drag = null; pv.draw(); });
-    function renderRects() {
-      rectBox.innerHTML = '';
-      if (!rects.length) rectBox.append(h('div', { class: 'meta' }, 'No area drawn yet.'));
-      rects.forEach((r, i) => rectBox.append(h('div', { class: 'rectrow' },
-        h('span', null, 'Area ' + (i + 1) + ' — ' + Math.round(r.w * 100) + '% × ' + Math.round(r.h * 100) + '% of the page'),
-        h('button', { class: 'x', onclick: () => { rects.splice(i, 1); renderRects(); pv.draw(); } }, '✕'))));
-      if (rects.length) rectBox.append(h('button', { onclick: () => { rects = []; renderRects(); pv.draw(); } }, 'Clear all areas'));
-      pv.draw();
-    }
-
-    /* ----- run ----- */
-    async function run() {
-      await withBusy(go, 'Working…', async () => {
-        const s = form.get(), outs = []; let removed = 0;
-        if (s.mode === 'detect' && !sel.size) throw new Error('Tick at least one item to delete.');
-        if (s.mode === 'cover' && !rects.length) throw new Error('Draw a rectangle on the preview over the watermark first.');
-        for (let i = 0; i < list.items.length; i++) {
-          const f = list.items[i].file; prog.set(i / list.items.length, 'Processing ' + f.name);
-          try {
-            const pdf = await loadLib(f);
-            if (s.mode === 'detect') removed += removeWatermarks(pdf, sel);
-            else {
-              const pages = pdf.getPages(), pick = selectPages(s.pagesMode, s.pagesRange, pages.length), color = hexRgb(s.color);
-              pages.forEach((page, idx) => {
-                if (!pick.has(idx)) return;
-                const pi = pageInfo(page);
-                rects.forEach(r => {
-                  const x0 = r.x * pi.pw, x1 = (r.x + r.w) * pi.pw, y0 = (1 - r.y - r.h) * pi.ph, y1 = (1 - r.y) * pi.ph;
-                  const c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => toUser(pi, x, y));
-                  const xs = c.map(p => p[0]), ys = c.map(p => p[1]);
-                  page.drawRectangle({ x: pi.x0 + Math.min(...xs), y: pi.y0 + Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys), color, borderWidth: 0 });
-                  removed++;
-                });
-              });
-            }
-            outs.push({ name: baseName(f.name) + s.suffix + '.pdf', data: await pdf.save() });
-          } catch (e) { console.error(e); toast(f.name + ': ' + (e.message || 'failed'), 'err'); }
-        }
-        prog.hide();
-        if (!outs.length) return;
-        res.show(outs, s.mode === 'detect' ? removed + ' object(s) removed' : removed + ' box(es) added');
-        if (s.mode === 'detect' && !removed) toast('Nothing matched in these files, so they are unchanged.', 'err');
-      });
-    }
-
-    onForm(); renderCands(); renderRects();
-    root.append(splitLayout(panel(null, pv.el), h('div', null,
-      panel('1. PDF files', dropZone({ kind: 'pdf', onFiles: fs => list.add(fs) }), list.el),
-      templateBar('unwatermark', form),
-      panel('2. Method', fMode, detectGroup, coverGroup, fSuffix),
-      h('div', { class: 'warn' }, 'Only remove watermarks from documents you created or have permission to edit.'),
-      panel(null, h('div', { class: 'btnrow' }, go), prog.el, res.el))));
-  }
-});
-
-/* ===================== HOME + ROUTER ===================== */
-const CATS = [
-  ['Organize', 'Organize PDF'],
-  ['Optimize', 'Optimize PDF'],
-  ['Convert', 'Convert PDF'],
-  ['Edit', 'Edit PDF']
-];
-const UNAVAILABLE = [
-  ['PDF → Word / PowerPoint / Excel', 'Rebuilding layouts needs a server-side converter.'],
-  ['Word / PowerPoint / Excel → PDF', 'Needs an Office rendering engine.'],
-  ['OCR PDF', 'Needs a large OCR engine (Tesseract.js can be added later).'],
-  ['Protect / Unlock PDF', 'Needs an encryption library (qpdf WASM can be added later).'],
-  ['Repair PDF', 'Needs a dedicated recovery engine.'],
-  ['Compare PDF', 'Can be added later.'],
-  ['Redact PDF', 'Needs true content removal; can be added later.'],
-  ['Translate PDF', 'Needs an AI translation service.'],
-  ['HTML to PDF', 'Needs a server-side browser.'],
-  ['PDF to PDF/A', 'Needs a server-side engine.'],
-  ['Scan to PDF', 'Use "Image to PDF" with photos from your phone.']
-];
-
-function renderHome(app) {
-  const grid = h('div');
-  const search = h('input', { type: 'search', placeholder: 'Search tools…', class: 'search', oninput: draw });
-  function draw() {
-    const q = search.value.trim().toLowerCase();
-    grid.innerHTML = '';
-    CATS.forEach(([cat, label]) => {
-      const list = TOOLS.filter(t => t.cat === cat && (!q || (t.title + ' ' + t.desc).toLowerCase().includes(q)));
-      if (!list.length) return;
-      grid.append(h('h2', { class: 'cat' }, label),
-        h('div', { class: 'cards' }, list.map(t => h('a', { class: 'card', href: '#/' + t.id },
-          h('span', { class: 'ticon', style: { background: t.color } }, t.icon), h('h3', null, t.title), h('p', null, t.desc)))));
-    });
-    if (!grid.children.length) grid.append(h('p', { class: 'note' }, 'No tools match your search.'));
-  }
-  draw();
-  app.append(
-    h('div', { class: 'hero' }, h('h1', null, 'Every PDF tool you need, on your own computer'),
-      h('p', null, 'Pick a tool. Your files are processed inside your browser and never uploaded anywhere.'), search),
-    grid,
-    h('details', { class: 'unavail' }, h('summary', null, 'Tools from other sites that are not available in this offline version'),
-      h('ul', null, UNAVAILABLE.map(([n, why]) => h('li', null, h('b', null, n), ' — ', why)))));
-}
-
-function route() {
-  const id = location.hash.replace(/^#\/?/, ''), def = TOOLS.find(t => t.id === id), app = $q('#app');
-  app.innerHTML = ''; window.scrollTo(0, 0);
-  document.title = def ? def.title + ' · PDF Toolkit' : 'PDF Toolkit';
-  app.classList.toggle('wide', !!def && ['watermark', 'unwatermark', 'pagenumbers', 'crop', 'edit', 'rotate', 'organize'].includes(def.id));
-  if (!window.PDFLib || !window.pdfjsLib || !window.JSZip) {
-    app.append(h('div', { class: 'banner' }, 'Some libraries could not be loaded from the internet (pdf-lib, pdf.js, JSZip). Check your connection and reload the page.'));
-    if (!window.PDFLib) return;
-  }
-  if (!def) { renderHome(app); return; }
-  app.append(h('a', { class: 'back', href: '#/' }, '← All tools'),
-    h('div', { class: 'thead' }, h('span', { class: 'ticon', style: { background: def.color } }, def.icon), h('div', null, h('h1', null, def.title), h('p', null, def.desc))));
-  const body = h('div', { class: 'tbody' }); app.append(body);
-  try { def.render(body); } catch (e) { console.error(e); body.append(h('div', { class: 'banner' }, 'Something went wrong: ' + e.message)); }
-}
-window.addEventListener('hashchange', route);
-route();
-
-</script>
-</body>
-</html>
+        pickMode = false; pickBtn.textContent = '🎨 Pick co
